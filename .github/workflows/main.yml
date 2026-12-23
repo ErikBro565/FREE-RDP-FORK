@@ -1,0 +1,123 @@
+name: Persistent Windows RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      # 1. Memulihkan identitas ZeroTier & folder data
+      - name: Restore ZeroTier Identity & Saved Data
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\ProgramData\ZeroTier\One
+            C:\SavedData
+          key: rdp-persistent-${{ github.workflow }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            rdp-persistent-${{ github.workflow }}-
+
+      # 2. Mengaktifkan RDP dan membuka Firewall
+      - name: Configure Core RDP Settings
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+          netsh advfirewall firewall delete rule name="RDP-ZeroTier" 2>$null
+          netsh advfirewall firewall add rule name="RDP-ZeroTier" dir=in action=allow protocol=TCP localport=3389
+          Restart-Service -Name TermService -Force
+
+      # 3. Membuat akun login RDP & menyiapkan folder penyimpanan permanen
+      - name: Create RDP User & Persistent Folder
+        run: |
+          $username = "DenzzNOV"
+          $password = "DenzzNO@123"
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          New-LocalUser -Name $username -Password $securePass -AccountNeverExpires -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Administrators" -Member $username -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path "C:\SavedData" -Force | Out-Null
+          $WshShell = New-Object -comObject WScript.Shell
+          $Shortcut = $WshShell.CreateShortcut("C:\Users\Public\Desktop\SavedData.lnk")
+          $Shortcut.TargetPath = "C:\SavedData"
+          $Shortcut.Save()
+
+      # 4. Install ZeroTier lewat winget
+      - name: Install ZeroTier
+        run: |
+          winget install --id=ZeroTier.ZeroTierOne -e --silent --accept-package-agreements --accept-source-agreements
+          Start-Service -Name ZeroTierOneService -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 5
+
+      # 5. Gabung ke Jaringan ZeroTier
+      - name: Establish Persistent ZeroTier Connection
+        env:
+          ZT_NET_ID: ${{ secrets.ZEROTIER_NETWORK_ID }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:ZT_NET_ID)) {
+              Write-Error "Secret ZEROTIER_NETWORK_ID kosong!"
+              exit 1
+          }
+
+          $ztCli = "${env:ProgramFiles(x86)}\ZeroTier\One\zerotier-cli.bat"
+          if (-not (Test-Path $ztCli)) {
+              $ztCli = "$env:ProgramFiles\ZeroTier\One\zerotier-cli.bat"
+          }
+
+          & $ztCli join $env:ZT_NET_ID
+          Write-Host "Menunggu IP ZeroTier (Buka https://zerotier.com & centang 'Auth' sekarang)..."
+
+          $ztIP = $null
+          $retries = 0
+          while (-not $ztIP -and $retries -lt 45) {
+              $ipOut = & $ztCli get $env:ZT_NET_ID ip4 2>$null
+              if ($ipOut -match "^(\d+\.\d+\.\d+\.\d+)$") {
+                  $ztIP = $matches[1]
+                  break
+              }
+              Start-Sleep -Seconds 4
+              $retries++
+          }
+
+          if (-not $ztIP) {
+              Write-Error "Gagal mendapatkan IP ZeroTier. Pastikan kotak 'Auth' sudah dicentang."
+              exit 1
+          }
+          echo "ZEROTIER_IP=$ztIP" >> $env:GITHUB_ENV
+
+      # 6. Cek koneksi port 3389
+      - name: Verify RDP Accessibility
+        run: |
+          $testResult = Test-NetConnection -ComputerName $env:ZEROTIER_IP -Port 3389
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Error "Port RDP 3389 belum terbuka."
+              exit 1
+          }
+
+      # 7. Menjaga sesi tetap hidup (berhenti di menit ke-345 agar sempat save data)
+      - name: Maintain RDP Session
+        run: |
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 2)
+          $savedCount = (Get-ChildItem -Path "C:\SavedData" -Force | Measure-Object).Count
+
+          Write-Host "`n=========================================="
+          Write-Host "IP ZeroTier  : $env:ZEROTIER_IP"
+          Write-Host "Username     : DenzzNOV"
+          Write-Host "Password     : DenzzNO@123"
+          Write-Host "CPU          : $($cpu.Name) ($($cpu.NumberOfLogicalProcessors) vCPU)"
+          Write-Host "RAM          : $ramGB GB"
+          Write-Host "Folder Data  : C:\SavedData ($savedCount item terdeteksi)"
+          Write-Host "==========================================`n"
+
+          for ($i = 1; $i -le 69; $i++) {
+              Write-Host "[$i/69] [$(Get-Date -Format 'HH:mm:ss')] RDP Aktif..."
+              Start-Sleep -Seconds 300
+          }
+          Write-Host "Menghentikan proses yang berjalan di C:\SavedData agar cache tidak gagal..."
+          Get-Process | Where-Object { $_.Path -like "C:\SavedData*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 5
+          Write-Host "Waktu selesai (5 jam 45 menit). Menyimpan data ke cache..."
